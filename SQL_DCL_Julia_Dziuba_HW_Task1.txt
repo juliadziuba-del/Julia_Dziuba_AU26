@@ -1,0 +1,187 @@
+SQL DCL Homework - Task 1
+Security precautions in the dvd_rental database
+Author: Julia Dziuba
+
+
+1. EXISTING USERS / ROLES AND THEIR PERMISSIONS
+-----------------------------------------------
+
+    SELECT rolname, rolsuper, rolcreaterole, rolcreatedb, rolcanlogin, rolconnlimit
+    FROM pg_roles
+    WHERE rolname NOT LIKE 'pg\_%';
+     rolname  | rolsuper | rolcreaterole | rolcreatedb | rolcanlogin | rolconnlimit
+    ----------+----------+---------------+-------------+-------------+--------------
+     postgres | t        | t             | t           | t           |           -1
+    (1 row)
+
+There is only one user, postgres (the built-in pg_ roles are not shown). It is a
+superuser: it can create roles and databases and can do anything in the
+database. rolconnlimit = -1 means it has no connection limit.
+
+
+2. TABLE-LEVEL PRIVILEGES
+-------------------------
+Privileges on the customer table:
+
+    SELECT grantee, table_name, privilege_type
+    FROM information_schema.role_table_grants
+    WHERE table_name = 'customer';
+     grantee  | table_name | privilege_type
+    ----------+------------+----------------
+     postgres | customer   | INSERT
+     postgres | customer   | SELECT
+     postgres | customer   | UPDATE
+     postgres | customer   | DELETE
+     postgres | customer   | TRUNCATE
+     postgres | customer   | REFERENCES
+     postgres | customer   | TRIGGER
+    (7 rows)
+
+Who has privileges on tables and views in the public schema:
+
+    SELECT grantee, COUNT(DISTINCT table_name) AS tables_and_views
+    FROM information_schema.role_table_grants
+    WHERE table_schema = 'public'
+    GROUP BY grantee;
+     grantee  | tables_and_views
+    ----------+------------------
+     postgres |               28
+    (1 row)
+
+Only postgres has table privileges, on all 28 tables and views. No other user or
+group has been given any access.
+
+
+3. ROW-LEVEL SECURITY POLICIES
+------------------------------
+
+    SELECT * FROM pg_policies;
+     schemaname | tablename | policyname | permissive | roles | cmd | qual | with_check
+    ------------+-----------+------------+------------+-------+-----+------+------------
+    (0 rows)
+
+
+    SELECT tablename, tableowner, rowsecurity
+    FROM pg_tables
+    WHERE tablename IN ('customer', 'rental', 'payment');
+     tablename | tableowner | rowsecurity
+    -----------+------------+-------------
+     customer  | postgres   | f
+     payment   | postgres   | f
+     rental    | postgres   | f
+    (3 rows)
+
+There are no policies (0 rows), and row-level security is off for the checked
+tables (rowsecurity = f). If a user got SELECT on rental or payment, they would
+see the data of all customers.
+
+
+4. DATABASE-LEVEL SETTINGS
+--------------------------
+Connection limits:
+
+    SELECT datname, datconnlimit, datacl
+    FROM pg_database
+    WHERE datname = 'dvd_rental';
+      datname   | datconnlimit | datacl
+    ------------+--------------+--------
+     dvd_rental |           -1 |
+    (1 row)
+
+
+    SHOW max_connections;
+     max_connections
+    -----------------
+     100
+    (1 row)
+
+The database has no connection limit of its own (-1). The whole server allows 100
+connections. The empty datacl column means the default rights are used: every
+user can connect to the database and create temporary tables.
+
+Passwords, encryption and logging:
+
+    SHOW password_encryption;
+     password_encryption
+    ---------------------
+     scram-sha-256
+    (1 row)
+
+
+    SHOW ssl;
+     ssl
+    -----
+     off
+    (1 row)
+
+
+    SHOW log_connections;
+     log_connections
+    -----------------
+     off
+    (1 row)
+
+New passwords are stored with scram-sha-256, which is secure. SSL is off, so data
+sent over the network is not encrypted. Connections are not logged.
+
+Authentication methods (pg_hba.conf):
+
+    SELECT type, database, user_name, address, auth_method
+    FROM pg_hba_file_rules;
+     type  |   database    | user_name |  address  |  auth_method
+    -------+---------------+-----------+-----------+---------------
+     local | {all}         | {all}     |           | trust
+     host  | {all}         | {all}     | 127.0.0.1 | trust
+     host  | {all}         | {all}     | ::1       | trust
+     local | {replication} | {all}     |           | trust
+     host  | {replication} | {all}     | 127.0.0.1 | trust
+     host  | {replication} | {all}     | ::1       | trust
+     host  | {all}         | {all}     | all       | scram-sha-256
+    (7 rows)
+
+- "trust": local connections (from the same machine) need no password.
+- "scram-sha-256": connections from other addresses need a password.
+
+
+5. IS IT SUFFICIENT OR RISKY?
+-----------------------------
+It is RISKY. It is fine for practice, but not for a real application.
+
+Good:
+- Only postgres has access to the tables.
+- Passwords are stored with scram-sha-256.
+
+Vulnerability 1: local connections use "trust".
+Anyone who can run commands on the server can log in as the superuser postgres
+without a password.
+Improvement: in pg_hba.conf, replace "trust" with "scram-sha-256" (set the
+passwords first), then reload the configuration:
+    SELECT pg_reload_conf();
+
+Vulnerability 2: there is only a superuser.
+All work has to be done with full rights, so one mistake or a stolen password
+affects everything.
+Improvement: create separate users and groups, and give each one only the
+permissions it needs. Use postgres only for administration. (Task 2 shows how.)
+
+Vulnerability 3: the function rewards_report.
+
+    SELECT proname, prosecdef, proacl
+    FROM pg_proc
+    WHERE proname = 'rewards_report';
+        proname     | prosecdef | proacl
+    ----------------+-----------+--------
+     rewards_report | t         |
+    (1 row)
+
+prosecdef = t means the function runs with the rights of its owner (postgres).
+The empty proacl means every user may run it. It also does not set a fixed
+search_path. Because of this, a user without table permissions could abuse it to
+read customer data.
+Improvement:
+    REVOKE EXECUTE ON FUNCTION rewards_report(integer, numeric) FROM PUBLIC;
+    ALTER FUNCTION rewards_report(integer, numeric)
+        SET search_path = public, pg_temp;
+
+Other improvements: turn on SSL, turn on log_connections, set connection limits
+for users, and use row-level security for customer data.

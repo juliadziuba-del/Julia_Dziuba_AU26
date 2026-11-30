@@ -1,0 +1,109 @@
+SQL DCL Homework - Task 4
+Questions and answers
+Author: Julia Dziuba
+
+
+1. How can one restrict access to certain columns of a database table?
+---------------------------------------------------------------------
+Give SELECT only on the columns the user needs, not on the whole table. The same
+can be done for INSERT and UPDATE. Another way is to create a view with only
+those columns and give access to the view instead of the table.
+
+Note: if the user already has SELECT on the whole table, revoking one column does
+not work. Revoke the table permission first, then grant the allowed columns.
+
+Example:
+    CREATE ROLE support_agent;
+    GRANT SELECT (customer_id, first_name, last_name)
+        ON customer TO support_agent;
+
+    SET ROLE support_agent;
+    SELECT customer_id, first_name, last_name FROM customer;  -- works
+    SELECT email FROM customer;
+    -- ERROR:  permission denied for table customer
+    RESET ROLE;
+
+Real scenario: a support employee needs customer names to help them, but does not
+need to see their e-mail addresses.
+
+
+2. What is the difference between user identification and authentication?
+------------------------------------------------------------------------
+Identification means saying who you are, for example by giving a username.
+Authentication means proving it, for example with a password or a certificate.
+After that comes authorization: what the user is allowed to do.
+
+Example: when someone connects with
+    psql -h <server> -U rentaluser -d dvd_rental
+the name "rentaluser" is the identification. If the server uses password
+authentication, entering the correct password is the authentication. GRANT then
+controls authorization: this user can read customer, but cannot read payment.
+With the "trust" method, the user is identified but does not have to prove it.
+
+Real scenario: in online banking, you type your login (identification), then your
+password and a code from your phone (authentication).
+
+
+3. What are the recommended authentication protocols for PostgreSQL?
+-------------------------------------------------------------------
+- scram-sha-256: the best choice for password login. The password is not sent as
+  plain text.
+- cert: login with an SSL certificate. Often used for applications.
+- gss (Kerberos): single sign-on in companies. sspi is a similar option on
+  Windows.
+- ldap: uses accounts from a company directory. Use it with SSL.
+- peer: for local connections; uses the operating system username.
+- oauth: login through an external identity provider (PostgreSQL 18 and newer).
+
+Not recommended: trust (no check at all), password (sends the password as plain
+text unless SSL is used) and md5 (old and deprecated).
+
+Source: https://www.postgresql.org/docs/current/auth-methods.html
+        https://www.postgresql.org/docs/current/auth-password.html
+
+Example: check how new passwords are stored:
+    SHOW password_encryption;        -- result: scram-sha-256
+
+A line in pg_hba.conf that makes rentaluser use a password when connecting to
+dvd_rental from a local network (the address is an example):
+    host    dvd_rental    rentaluser    192.168.1.0/24    scram-sha-256
+
+Real scenario: a company's web application connects to its database over SSL with
+a scram-sha-256 password, while employees use single sign-on (Kerberos).
+
+
+4. What is proxy authentication in PostgreSQL and what is it for? Why does it
+   make role-based access control easier to implement?
+----------------------------------------------------------------------------
+Proxy authentication means that one account (the proxy, for example an
+application) logs in to the database and then works on behalf of another role.
+PostgreSQL has no separate feature with this name. It is done with SET ROLE: the
+proxy is a member of other roles and switches to one of them.
+
+It is useful because an application can serve many users through one login. The
+application must check who the end user is; the database only checks the proxy's
+password.
+
+It makes role-based access control easier because permissions and policies are
+set once on the roles. After SET ROLE they apply automatically. To let the proxy
+use a role, or to stop it, one GRANT or REVOKE is enough.
+
+Example:
+    CREATE ROLE app_user LOGIN PASSWORD 'app_password' NOINHERIT;
+    GRANT CONNECT ON DATABASE dvd_rental TO app_user;
+    GRANT client_mary_smith TO app_user;
+
+Connected as app_user:
+    SELECT COUNT(*) FROM payment;
+    -- ERROR:  permission denied for table payment
+    SET ROLE client_mary_smith;
+    SELECT COUNT(*) FROM payment;    -- result: 64 (only Mary's payments)
+    RESET ROLE;
+
+NOINHERIT means app_user does not get Mary's permissions until it uses SET ROLE.
+Be careful: whoever can run any SQL as app_user can switch to every role given to
+it, so give it only the roles it needs.
+
+Real scenario: a DVD rental website connects as one application user. When Mary
+logs in on the website, the application switches to her role, and row-level
+security shows her only her own rentals and payments.
